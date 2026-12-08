@@ -7,12 +7,35 @@ import {
   ArrowRight,
   UserPlus,
   Shield,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { usePortalStore } from '../context/PortalStoreContext';
+import { useToast } from '../context/ToastContext';
 import { SetPasswordView } from './SetPasswordView';
 
 export const AuthLoginView: React.FC = () => {
-  const { users, loginWithUsername, requestAccess } = usePortalStore();
+  const {
+    users,
+    loginWithUsername,
+    requestAccess,
+    isDatabaseOffline,
+    checkDatabaseConnection,
+  } = usePortalStore();
+  const { showToast } = useToast();
+  const [isRetryingDb, setIsRetryingDb] = useState(false);
+
+  const handleRetryDbConnection = async () => {
+    if (isRetryingDb) return;
+    setIsRetryingDb(true);
+    const ok = await checkDatabaseConnection();
+    setIsRetryingDb(false);
+    if (ok) {
+      showToast('Conexão com o banco de dados restabelecida!', 'success');
+    } else {
+      showToast('Erro no banco de dados — fale com a gestão', 'error');
+    }
+  };
 
   const [authMode, setAuthMode] = useState<'login' | 'request-access' | 'set-password'>('login');
   const [username, setUsername] = useState(import.meta.env.DEV ? 'david.furtado' : '');
@@ -159,6 +182,34 @@ export const AuthLoginView: React.FC = () => {
 
         {/* Coluna de Acesso */}
         <div className="lg:col-span-7 p-8 space-y-6">
+          {isDatabaseOffline && (
+            <div
+              role="alert"
+              className="p-4 bg-gradient-to-r from-red-50 to-amber-50 border border-red-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-red-900 shadow-2xs"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="text-xs sm:text-sm font-extrabold text-red-900 leading-snug">
+                    Erro no banco de dados — fale com a gestão
+                  </div>
+                  <p className="text-[11px] text-red-800/90 leading-relaxed">
+                    Não foi possível conectar ao servidor. O acesso sincronizado e o salvamento na nuvem estão indisponíveis no momento.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetryDbConnection}
+                disabled={isRetryingDb}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white bg-red-700 hover:bg-red-800 rounded-lg transition-colors cursor-pointer disabled:opacity-60 shrink-0 self-start sm:self-center"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRetryingDb ? 'animate-spin' : ''}`} />
+                <span>{isRetryingDb ? 'Verificando...' : 'Tentar novamente'}</span>
+              </button>
+            </div>
+          )}
+
           {authMode === 'login' ? (
             <>
               <div>

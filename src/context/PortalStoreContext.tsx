@@ -20,7 +20,13 @@ import {
   normalizeRoleDefaultPermissions,
   saveRoleDefaultPermissions,
 } from '../lib/permissions';
-import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
+import {
+  isDatabaseConnectionError,
+  isSupabaseConfigured,
+  onSupabaseNetworkError,
+  onSupabaseRequestSuccess,
+  supabase,
+} from '../lib/supabaseClient';
 import {
   AttachedGuideItem,
   AuditLogEntry,
@@ -101,6 +107,8 @@ interface PortalStoreContextValue {
 
   // Sincronização em Nuvem / Realtime
   isSupabaseSynced: boolean;
+  isDatabaseOffline: boolean;
+  checkDatabaseConnection: () => Promise<boolean>;
   isSyncing: boolean;
   lastSyncedAt: string | null;
   syncNow: () => Promise<void>;
@@ -516,10 +524,13 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
   const { showToast } = useToast();
+  const [isDatabaseOffline, setIsDatabaseOffline] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const isFetchingRef = useRef(false);
   const pendingRefetchRef = useRef(false);
+  const isHealthCheckInFlightRef = useRef(false);
+  const lastDbOfflineToastRef = useRef(0);
   const [users, setUsers] = useState<UserProfile[]>(() => {
     try {
       const stored = localStorage.getItem('portal_users_store');
@@ -860,9 +871,76 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     } catch {}
   }, [surveyResponses]);
 
+  const notifyDatabaseOffline = useCallback(
+    (emitToast = true) => {
+      setIsDatabaseOffline(true);
+      if (emitToast) {
+        const now = Date.now();
+        if (now - lastDbOfflineToastRef.current > 4000) {
+          lastDbOfflineToastRef.current = now;
+          showToast('Erro no banco de dados — fale com a gestão', 'error');
+        }
+      }
+    },
+    [showToast]
+  );
+
+  // Verificação leve de disponibilidade do banco Supabase
+  const checkDatabaseConnection = useCallback(async (): Promise<boolean> => {
+    if (!isSupabaseConfigured) {
+      setIsDatabaseOffline(true);
+      return false;
+    }
+
+    isHealthCheckInFlightRef.current = true;
+    try {
+      const { error } = await supabase
+        .from('portal_settings')
+        .select('key')
+        .limit(1);
+
+      if (error) {
+        console.error('Falha ao verificar conexão com o Supabase:', error);
+        setIsDatabaseOffline(true);
+        return false;
+      }
+
+      setIsDatabaseOffline(false);
+      return true;
+    } catch (err) {
+      console.error('Exceção ao verificar conexão com o Supabase:', err);
+      setIsDatabaseOffline(true);
+      return false;
+    } finally {
+      isHealthCheckInFlightRef.current = false;
+    }
+  }, []);
+
+  // Monitoramento global de falhas de rede/conexão em qualquer leitura, gravação, atualização ou exclusão no Supabase
+  React.useEffect(() => {
+    const unsubscribeError = onSupabaseNetworkError(() => {
+      notifyDatabaseOffline(!isHealthCheckInFlightRef.current);
+    });
+    const unsubscribeSuccess = onSupabaseRequestSuccess(() => {
+      setIsDatabaseOffline(false);
+    });
+    return () => {
+      unsubscribeError();
+      unsubscribeSuccess();
+    };
+  }, [notifyDatabaseOffline]);
+
+  // Executa verificação inicial de disponibilidade automaticamente ao carregar o portal
+  React.useEffect(() => {
+    void checkDatabaseConnection();
+  }, [checkDatabaseConnection]);
+
   // Sincronização real com banco de dados Supabase (bidirecional + realtime)
   const fetchAllFromSupabase = useCallback(async () => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured) {
+      setIsDatabaseOffline(true);
+      return;
+    }
 
     if (isFetchingRef.current) {
       pendingRefetchRef.current = true;
@@ -1192,9 +1270,31 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       }
 
-      setLastSyncedAt(new Date().toISOString());
+      const responsesWithConnectionError = [
+        usersRes,
+        charsRes,
+        exercisesRes,
+        checklistsRes,
+        collabsRes,
+        asgsRes,
+        surveysRes,
+        surveyRespsRes,
+        catsRes,
+        auditRes,
+        settingsRes,
+      ].some((res) => isDatabaseConnectionError(res.error));
+
+      if (responsesWithConnectionError) {
+        notifyDatabaseOffline(true);
+      } else {
+        setIsDatabaseOffline(false);
+        setLastSyncedAt(new Date().toISOString());
+      }
     } catch (err) {
       console.error('Erro ao sincronizar dados com Supabase:', err);
+      if (isDatabaseConnectionError(err) || err instanceof TypeError) {
+        notifyDatabaseOffline(true);
+      }
     } finally {
       isFetchingRef.current = false;
       setIsSyncing(false);
@@ -1203,12 +1303,20 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         void fetchAllFromSupabase();
       }
     }
-  }, []);
+  }, [notifyDatabaseOffline]);
 
   const syncNow = useCallback(async () => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured) {
+      setIsDatabaseOffline(true);
+      return;
+    }
+    const isOnline = await checkDatabaseConnection();
+    if (!isOnline) {
+      notifyDatabaseOffline(true);
+      return;
+    }
     await fetchAllFromSupabase();
-  }, [fetchAllFromSupabase]);
+  }, [checkDatabaseConnection, fetchAllFromSupabase, notifyDatabaseOffline]);
 
   React.useEffect(() => {
     if (!isSupabaseConfigured) return;
@@ -5782,6 +5890,8 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       logout,
       hasPermission,
       isSupabaseSynced: isSupabaseConfigured,
+      isDatabaseOffline,
+      checkDatabaseConnection,
       isSyncing,
       lastSyncedAt,
       syncNow,
@@ -5861,6 +5971,8 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       switchDemoUser,
       logout,
       hasPermission,
+      isDatabaseOffline,
+      checkDatabaseConnection,
       isSyncing,
       lastSyncedAt,
       syncNow,

@@ -15,6 +15,7 @@ import {
   Lock,
   RefreshCw,
   GitBranch,
+  AlertTriangle,
 } from 'lucide-react';
 import { usePortalStore } from '../../context/PortalStoreContext';
 import { useToast } from '../../context/ToastContext';
@@ -55,6 +56,8 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
     surveys,
     trackTemplates,
     isSupabaseSynced,
+    isDatabaseOffline,
+    checkDatabaseConnection,
     isSyncing,
     lastSyncedAt,
     syncNow,
@@ -62,6 +65,20 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
   const { showToast } = useToast();
 
   const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [isCheckingDbConnection, setIsCheckingDbConnection] = useState(false);
+
+  const handleRetryDatabaseConnection = async () => {
+    if (isCheckingDbConnection) return;
+    setIsCheckingDbConnection(true);
+    const connected = await checkDatabaseConnection();
+    setIsCheckingDbConnection(false);
+    if (connected) {
+      showToast('Conexão com o banco de dados restabelecida!', 'success');
+      void syncNow();
+    } else {
+      showToast('Erro no banco de dados — fale com a gestão', 'error');
+    }
+  };
 
   const isCollaborator = currentUser?.role === 'colaborador';
   const isActorOnly = isActorOnlyUser(currentUser);
@@ -661,6 +678,39 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
               })}
           </div>
 
+          {isDatabaseOffline && (
+            <div
+              role="alert"
+              className="bg-gradient-to-r from-red-50 via-red-50 to-amber-50 border-b border-red-300 px-6 lg:px-8 py-3.5 no-print print:hidden"
+            >
+              <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-red-100 border border-red-300 text-red-700 flex items-center justify-center shrink-0 mt-0.5">
+                    <AlertTriangle className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-extrabold text-red-900 leading-snug">
+                      Erro no banco de dados — fale com a gestão
+                    </div>
+                    <p className="text-xs text-red-800/90 leading-relaxed">
+                      Não foi possível conectar ao servidor. As alterações podem não ser salvas na nuvem até o restabelecimento.
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleRetryDatabaseConnection}
+                  disabled={isCheckingDbConnection}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-red-700 hover:bg-red-800 rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-60 shrink-0 self-start sm:self-center"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isCheckingDbConnection ? 'animate-spin' : ''}`} />
+                  <span>{isCheckingDbConnection ? 'Verificando...' : 'Tentar novamente'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <main className="flex-1 p-6 lg:p-8 max-w-[1440px] w-full mx-auto print:p-0 print:m-0 print:max-w-none">
             {children}
           </main>
@@ -670,7 +720,23 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
       <footer className="bg-white border-t border-slate-200 px-6 py-3 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 no-print print:hidden">
         <span>Portal de Desempenho · Simulação de Atendimento & Gestão de Treinamento</span>
         <div className="flex items-center gap-3 flex-wrap justify-end">
-          {isSupabaseSynced ? (
+          {isDatabaseOffline ? (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-red-800 bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">
+                <AlertTriangle className="w-3 h-3 text-red-600" />
+                <span>Banco de dados indisponível</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleRetryDatabaseConnection}
+                disabled={isCheckingDbConnection}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold text-red-800 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${isCheckingDbConnection ? 'animate-spin' : ''}`} />
+                <span>{isCheckingDbConnection ? 'Verificando...' : 'Tentar novamente'}</span>
+              </button>
+            </div>
+          ) : isSupabaseSynced ? (
             <div className="flex items-center gap-2">
               <span
                 className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full"
@@ -686,8 +752,13 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  await syncNow();
-                  showToast('Dados sincronizados com a nuvem!', 'success');
+                  const ok = await checkDatabaseConnection();
+                  if (ok) {
+                    await syncNow();
+                    showToast('Dados sincronizados com a nuvem!', 'success');
+                  } else {
+                    showToast('Erro no banco de dados — fale com a gestão', 'error');
+                  }
                 }}
                 disabled={isSyncing}
                 className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold text-[#0f3e2e] bg-slate-100 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
