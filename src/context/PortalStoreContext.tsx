@@ -101,7 +101,6 @@ interface PortalStoreContextValue {
   archiveUser: (userId: string) => Promise<MutationResult>;
   restoreArchivedUser: (userId: string) => Promise<MutationResult>;
   unlockPasswordChange: (userId: string) => Promise<MutationResult>;
-  switchDemoUser: (userId: string) => MutationResult;
   logout: () => void;
   hasPermission: (perm: PermissionKey) => boolean;
 
@@ -520,6 +519,51 @@ function mapCollaboratorToDbRow(col: Collaborator) {
   };
 }
 
+function ensureActiveAdminAccounts(list: UserProfile[]): {
+  users: UserProfile[];
+  restoredAdmin?: UserProfile;
+} {
+  const hasActiveApprovedAdmin = list.some(
+    (u) =>
+      u.role === 'admin' &&
+      u.isActive &&
+      (u.status === 'ativo' || u.status === 'aprovado_sem_senha')
+  );
+
+  if (hasActiveApprovedAdmin) {
+    return { users: list };
+  }
+
+  const defaultMaster = INITIAL_USERS.find((u) => u.role === 'admin') || INITIAL_USERS[0];
+  const existingMasterIndex = list.findIndex(
+    (u) =>
+      u.username.toLowerCase() === defaultMaster.username.toLowerCase() ||
+      u.id === defaultMaster.id ||
+      u.role === 'admin'
+  );
+
+  if (existingMasterIndex !== -1) {
+    const existing = list[existingMasterIndex];
+    const hasPassword = Boolean(existing.password && existing.password.trim().length > 0);
+    const restoredAdmin: UserProfile = {
+      ...existing,
+      role: 'admin',
+      isActive: true,
+      status: hasPassword ? 'ativo' : 'aprovado_sem_senha',
+      canChangePassword: hasPassword ? Boolean(existing.canChangePassword) : true,
+      isGuardianHost: true,
+      individualPermissions: Array.from(
+        new Set([...(existing.individualPermissions || []), ...defaultMaster.individualPermissions])
+      ),
+    };
+    const nextUsers = [...list];
+    nextUsers[existingMasterIndex] = restoredAdmin;
+    return { users: nextUsers, restoredAdmin };
+  }
+
+  return { users: [defaultMaster, ...list], restoredAdmin: defaultMaster };
+}
+
 export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
@@ -537,32 +581,25 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       if (stored) {
         const parsed: UserProfile[] = JSON.parse(stored);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          // Preserva todos os usuários cadastrados e garante os perfis corporativos essenciais
-          const combined = [...parsed];
-          INITIAL_USERS.forEach((def) => {
-            if (!combined.some((u) => u.username === def.username || u.id === def.id)) {
-              combined.push(def);
-            }
-          });
-          return combined;
+          return ensureActiveAdminAccounts(parsed).users;
         }
       }
     } catch {
       // fallback para dados iniciais
     }
-    return INITIAL_USERS;
+    return ensureActiveAdminAccounts(INITIAL_USERS).users;
   });
 
   const [currentUserId, setCurrentUserId] = useState<string | null>(() => {
     try {
       const saved = localStorage.getItem('portal_current_user_id');
-      if (saved !== null && saved !== '') {
-        return saved;
+      if (saved !== null && saved.trim() !== '') {
+        return saved.trim();
       }
     } catch {
-      // fallback
+      // sem sessão persistida
     }
-    return INITIAL_USERS[0]?.id || 'usr-admin-master';
+    return null;
   });
 
   // Persistência automática
@@ -1026,15 +1063,25 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
           ? (frozenSnapshotsRow.value as Record<string, EvaluationFrozenSnapshot>)
           : {};
 
-      // 0. Usuários do Portal
+      // 0. Usuários do Portal (preservando acesso ativo de administradores cadastrados)
       if (!usersRes.error && usersRes.data) {
         if (usersRes.data.length > 0) {
-          setUsers(usersRes.data.map(mapDbRowToUserProfile));
+          const mappedUsers = usersRes.data.map(mapDbRowToUserProfile);
+          const { users: safeguardedUsers, restoredAdmin } = ensureActiveAdminAccounts(mappedUsers);
+          setUsers(safeguardedUsers);
+
+          if (restoredAdmin) {
+            await supabase
+              .from('portal_users')
+              .upsert(mapUserProfileToDbRow(restoredAdmin), { onConflict: 'id' });
+          }
         } else {
           // Seed inicial de usuários na nuvem caso a tabela portal_users ainda esteja vazia
+          const seededUsers = ensureActiveAdminAccounts(INITIAL_USERS).users;
+          setUsers(seededUsers);
           await supabase
             .from('portal_users')
-            .upsert(INITIAL_USERS.map(mapUserProfileToDbRow), {
+            .upsert(seededUsers.map(mapUserProfileToDbRow), {
               onConflict: 'id',
               ignoreDuplicates: true,
             });
@@ -1364,10 +1411,20 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     };
   }, [fetchAllFromSupabase]);
 
-  const currentUser = useMemo(
-    () => users.find((u) => u.id === currentUserId) || null,
-    [users, currentUserId]
-  );
+  const currentUser = useMemo(() => {
+    if (!currentUserId) return null;
+    const found = users.find((u) => u.id === currentUserId);
+    if (!found) return null;
+    if (
+      !found.isActive ||
+      found.status === 'bloqueado' ||
+      found.status === 'arquivado' ||
+      found.status === 'pendente_aprovacao'
+    ) {
+      return null;
+    }
+    return found;
+  }, [users, currentUserId]);
 
   const appendAudit = useCallback(
     (
@@ -1472,8 +1529,9 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       }
 
-      // C. Se estiver aprovado sem senha (primeiro acesso)
-      if (target.status === 'aprovado_sem_senha') {
+      // C. Se estiver aprovado sem senha ou ativo ainda sem senha cadastrada (primeiro acesso)
+      const storedPassword = target.password ? target.password : '';
+      if (target.status === 'aprovado_sem_senha' || storedPassword.trim().length === 0) {
         return {
           success: false,
           status: 'aprovado_sem_senha',
@@ -1482,16 +1540,36 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       }
 
-      // D. Se estiver ativo: conferir senha se fornecida e usuário possui senha salva
-      if (target.password && passwordInput !== undefined) {
-        if (passwordInput !== target.password) {
-          return {
-            success: false,
-            status: target.status,
-            user: target,
-            message: 'Senha incorreta. Verifique suas credenciais.',
-          };
-        }
+      // D. Login real obrigatório: exigir e conferir senha cadastrada
+      if (!passwordInput) {
+        return {
+          success: false,
+          status: target.status,
+          user: target,
+          message: 'Informe sua senha corporativa para entrar no portal.',
+        };
+      }
+
+      if (passwordInput !== storedPassword) {
+        return {
+          success: false,
+          status: target.status,
+          user: target,
+          message: 'Senha incorreta. Verifique suas credenciais.',
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedUser: UserProfile = {
+        ...target,
+        lastLoginAt: nowIso,
+      };
+      setUsers((prev) => prev.map((u) => (u.id === target.id ? updatedUser : u)));
+      if (isSupabaseConfigured) {
+        void supabase
+          .from('portal_users')
+          .update({ last_login_at: nowIso })
+          .eq('id', target.id);
       }
 
       setCurrentUserId(target.id);
@@ -1500,13 +1578,13 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         'Autenticação',
         `Sessão iniciada como ${target.fullName} (@${target.username})`,
         'Sucesso',
-        target
+        updatedUser
       );
       return {
         success: true,
-        status: target.status,
-        user: target,
-        message: `Bem-vindo(a), ${target.fullName}!`,
+        status: updatedUser.status,
+        user: updatedUser,
+        message: `Bem-vindo(a), ${updatedUser.fullName}!`,
       };
     },
     [users, appendAudit]
@@ -1605,7 +1683,12 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         return { success: false, message: 'Usuário não encontrado.' };
       }
 
-      if (target.status !== 'aprovado_sem_senha' && !target.canChangePassword) {
+      const hasPasswordDefined = Boolean(target.password && target.password.trim().length > 0);
+      if (
+        target.status !== 'aprovado_sem_senha' &&
+        !target.canChangePassword &&
+        hasPasswordDefined
+      ) {
         return {
           success: false,
           message: 'Você não possui permissão para definir ou alterar sua senha no momento. Contate um Administrador.',
@@ -1705,6 +1788,29 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       const target = users.find((u) => u.id === userId);
       if (!target) return { success: false, message: 'Usuário não encontrado.' };
 
+      if (currentUser?.id === userId) {
+        return {
+          success: false,
+          message: 'Não é possível bloquear o usuário da sessão atual.',
+        };
+      }
+
+      if (target.role === 'admin') {
+        const otherActiveAdmins = users.filter(
+          (u) =>
+            u.id !== userId &&
+            u.role === 'admin' &&
+            u.isActive &&
+            (u.status === 'ativo' || u.status === 'aprovado_sem_senha')
+        );
+        if (otherActiveAdmins.length === 0) {
+          return {
+            success: false,
+            message: 'Não é possível bloquear o único administrador ativo do portal.',
+          };
+        }
+      }
+
       const updatedUser: UserProfile = {
         ...target,
         status: 'bloqueado',
@@ -1732,7 +1838,7 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
 
       return { success: true, message: `Usuário ${target.fullName} foi bloqueado.` };
     },
-    [users, appendAudit]
+    [users, currentUser?.id, appendAudit]
   );
 
   const unblockUser = useCallback(
@@ -1779,6 +1885,22 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
           success: false,
           message: 'Não é possível arquivar o usuário da sessão atual.',
         };
+      }
+
+      if (target.role === 'admin') {
+        const otherActiveAdmins = users.filter(
+          (u) =>
+            u.id !== userId &&
+            u.role === 'admin' &&
+            u.isActive &&
+            (u.status === 'ativo' || u.status === 'aprovado_sem_senha')
+        );
+        if (otherActiveAdmins.length === 0) {
+          return {
+            success: false,
+            message: 'Não é possível arquivar o único administrador ativo do portal.',
+          };
+        }
       }
 
       const updatedUser: UserProfile = {
@@ -1887,43 +2009,14 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     [users, appendAudit]
   );
 
-  const switchDemoUser = useCallback(
-    (userId: string): MutationResult => {
-      const target = users.find((u) => u.id === userId);
-      if (!target) {
-        return { success: false, message: 'Usuário não encontrado para alternância de perfil.' };
-      }
-
-      if (target.status === 'arquivado') {
-        return {
-          success: false,
-          message: 'Este usuário está arquivado. Contate um Administrador para reativação.',
-        };
-      }
-
-      if (target.status === 'bloqueado' || !target.isActive) {
-        return {
-          success: false,
-          message: `O usuário ${target.fullName} está BLOQUEADO/INATIVO no sistema.`,
-        };
-      }
-
-      setCurrentUserId(target.id);
-      appendAudit(
-        'Alternância de Sessão',
-        'Autenticação',
-        `Perfil ativo alterado para ${target.fullName} (${target.role})`,
-        'Sucesso',
-        target
-      );
-      return { success: true, message: `Perfil alterado para ${target.fullName}.` };
-    },
-    [users, appendAudit]
-  );
-
   const logout = useCallback(() => {
     if (currentUser) {
       appendAudit('Logout Efetuado', 'Autenticação', `Sessão encerrada para ${currentUser.fullName}`, 'Sucesso');
+    }
+    try {
+      localStorage.removeItem('portal_current_user_id');
+    } catch {
+      // ignore storage errors
     }
     setCurrentUserId(null);
   }, [currentUser, appendAudit]);
@@ -5746,6 +5839,23 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         return { success: false, message: 'Usuário não localizado.' };
       }
 
+      const willRemainActiveAdmin = payload.role === 'admin' && payload.isActive;
+      if (targetUser.role === 'admin' && !willRemainActiveAdmin) {
+        const otherActiveAdmins = users.filter(
+          (u) =>
+            u.id !== targetUser.id &&
+            u.role === 'admin' &&
+            u.isActive &&
+            (u.status === 'ativo' || u.status === 'aprovado_sem_senha')
+        );
+        if (otherActiveAdmins.length === 0) {
+          return {
+            success: false,
+            message: 'Não é possível desativar ou remover o perfil de administrador da única conta administrativa ativa.',
+          };
+        }
+      }
+
       const isColabRole = payload.role === 'colaborador';
       const hasGuardianPerm = payload.individualPermissions.includes('can_act_as_guardian_host');
       const resolvedGuardianHost = isColabRole
@@ -5840,14 +5950,14 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         fullName: payload.fullName.trim(),
         email: normalized,
         role: payload.role,
-        status: 'ativo',
-        canChangePassword: false,
+        status: 'aprovado_sem_senha',
+        canChangePassword: true,
         department: payload.department.trim() || 'Operações',
         isActive: true,
         isGuardianHost: resolvedGuardianHost,
         individualPermissions: syncedPermissions,
         createdAt: nowIso,
-        lastLoginAt: nowIso,
+        lastLoginAt: '',
       };
 
       setUsers((prev) => [...prev, newUser]);
@@ -5886,7 +5996,6 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       archiveUser,
       restoreArchivedUser,
       unlockPasswordChange,
-      switchDemoUser,
       logout,
       hasPermission,
       isSupabaseSynced: isSupabaseConfigured,
@@ -5968,7 +6077,6 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       archiveUser,
       restoreArchivedUser,
       unlockPasswordChange,
-      switchDemoUser,
       logout,
       hasPermission,
       isDatabaseOffline,

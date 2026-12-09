@@ -46,8 +46,6 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
 }) => {
   const {
     currentUser,
-    users,
-    switchDemoUser,
     logout,
     collaborators,
     checklists,
@@ -164,19 +162,6 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
     characters,
   ]);
 
-  // Ordenação prioritária dos perfis essenciais no seletor do header
-  const selectorUsers = useMemo(() => {
-    const priority = ['david.furtado', 'avaliador.teste', 'ator.teste', 'colaborador.teste'];
-    return [...users].sort((a, b) => {
-      const idxA = priority.indexOf(a.username);
-      const idxB = priority.indexOf(b.username);
-      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-      if (idxA !== -1) return -1;
-      if (idxB !== -1) return 1;
-      return a.fullName.localeCompare(b.fullName);
-    });
-  }, [users]);
-
   if (!currentUser) return null;
 
   // Helper para formatar a badge oficial dos perfis corporativos
@@ -288,21 +273,13 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
     return (idxA !== -1 ? idxA : 99) - (idxB !== -1 ? idxB : 99);
   });
 
-  const handleProfileSwitch = (targetUserId: string) => {
-    const targetUser = users.find((u) => u.id === targetUserId);
-    const res = switchDemoUser(targetUserId);
-    if (!res.success) {
-      showToast(res.message, 'error');
-    } else {
-      showToast(`Sessão alternada para ${targetUser?.fullName || 'novo usuário'}.`, 'info');
-      if (targetUser?.role === 'colaborador') {
-        onNavigate('my-development');
-      } else if (!canAccessPortalRoute(targetUser, activeRoute)) {
-        const nextRoute = getFirstAuthorizedRoute(targetUser) || 'collaborators';
-        onNavigate(nextRoute);
-      }
-    }
-  };
+  const userInitials = currentUser.fullName
+    .split(' ')
+    .filter(Boolean)
+    .map((n) => n[0])
+    .slice(0, 2)
+    .join('')
+    .toUpperCase();
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col text-slate-900">
@@ -509,31 +486,42 @@ export const PlatformShell: React.FC<PlatformShellProps> = ({
           <div className="flex-1" />
         )}
 
-        {/* Alternador de Perfil/Sessão e Logout */}
+        {/* Indicador Estático do Usuário Autenticado e Botão Sair */}
         <div className="flex items-center gap-3 shrink-0">
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-emerald-200 hidden xl:inline">Usuário:</span>
-            <select
-              aria-label="Selecionar Usuário da Sessão"
-              value={currentUser.id}
-              onChange={(e) => handleProfileSwitch(e.target.value)}
-              className="bg-emerald-950/90 text-white border border-emerald-700 rounded-lg px-2.5 py-1.5 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-400 cursor-pointer"
+          <div
+            className="flex items-center gap-2.5 bg-emerald-950/70 border border-emerald-700/70 rounded-xl px-3 py-1.5 select-none"
+            title={`${currentUser.fullName} (@${currentUser.username}) · ${getRoleBadge(currentUser.role)}`}
+          >
+            <span
+              className={`w-7 h-7 rounded-lg flex items-center justify-center font-bold text-[11px] shrink-0 shadow-2xs ${getAvatarBg(
+                currentUser.role
+              )}`}
             >
-              {selectorUsers.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.fullName} (@{u.username}) · {getRoleBadge(u.role)}
-                </option>
-              ))}
-            </select>
+              {userInitials}
+            </span>
+            <div className="hidden sm:flex flex-col leading-tight min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-bold text-white truncate max-w-[160px]">
+                  {currentUser.fullName}
+                </span>
+                <span className="text-[9px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-800/90 text-emerald-100 border border-emerald-600/70 shrink-0">
+                  {getRoleBadge(currentUser.role)}
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-emerald-200/90 truncate max-w-[180px]">
+                @{currentUser.username}
+              </span>
+            </div>
           </div>
 
           <button
             type="button"
             onClick={logout}
-            className="p-2 text-emerald-200 hover:text-white hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-100 hover:text-white bg-white/5 hover:bg-white/15 border border-white/15 rounded-lg transition-colors cursor-pointer"
             title="Sair da sessão"
           >
             <LogOut className="w-4 h-4" />
+            <span className="hidden sm:inline">Sair</span>
           </button>
         </div>
       </header>

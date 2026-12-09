@@ -238,6 +238,7 @@ const PortalAppInner: React.FC = () => {
   // Escuta os botões Voltar / Avançar do navegador (popstate)
   useEffect(() => {
     const handlePopState = () => {
+      if (!currentUser) return;
       const parsed = parsePortalLocation(window.location.pathname);
       const authorized = sanitizeAuthorizedLocation(getAuthorizedLocation(currentUser, parsed));
 
@@ -259,8 +260,27 @@ const PortalAppInner: React.FC = () => {
     return () => window.removeEventListener('popstate', handlePopState);
   }, [currentUser, sanitizeAuthorizedLocation]);
 
+  // Ao encerrar a sessão ou abrir sem usuário autenticado, limpa estado de rota e exibe Login Real
+  useEffect(() => {
+    if (currentUser) return;
+    setSelectedCollaboratorId(null);
+    setActiveAssignmentId(null);
+    if (typeof window !== 'undefined') {
+      const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (cleanPath !== '/' && cleanPath !== '/definir-senha') {
+        window.history.replaceState(null, '', '/');
+      }
+    }
+  }, [currentUser]);
+
   if (!currentUser) {
-    return <AuthLoginView />;
+    const cleanPath =
+      typeof window !== 'undefined' ? window.location.pathname.replace(/\/+$/, '') || '/' : '/';
+    return (
+      <AuthLoginView
+        initialMode={cleanPath === '/definir-senha' ? 'set-password' : 'login'}
+      />
+    );
   }
 
   // Ação fluida de iniciar avaliação
