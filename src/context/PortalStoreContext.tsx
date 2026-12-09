@@ -84,6 +84,8 @@ export interface LoginResult {
   success: boolean;
   status?: UserStatus;
   user?: UserProfile;
+  notFound?: boolean;
+  alreadyPending?: boolean;
   message: string;
 }
 
@@ -93,9 +95,17 @@ interface PortalStoreContextValue {
   users: UserProfile[];
   loginWithUsername: (username: string, password?: string) => LoginResult;
   loginWithEmail: (email: string, password?: string) => MutationResult;
-  requestAccess: (fullName: string, requestedUsername: string) => Promise<MutationResult>;
+  requestAccess: (
+    fullName: string,
+    requestedUsername: string,
+    options?: { cell?: string; password?: string; source?: 'manual' | 'auto_login' }
+  ) => Promise<MutationResult & { alreadyPending?: boolean; user?: UserProfile }>;
   setPassword: (username: string, newPassword: string) => Promise<MutationResult>;
-  approveUser: (userId: string, role: UserRole) => Promise<MutationResult>;
+  approveUser: (
+    userId: string,
+    role: UserRole,
+    options?: { fullName?: string; cell?: string }
+  ) => Promise<MutationResult>;
   rejectOrBlockUser: (userId: string) => Promise<MutationResult>;
   unblockUser: (userId: string) => Promise<MutationResult>;
   archiveUser: (userId: string) => Promise<MutationResult>;
@@ -517,6 +527,29 @@ function mapCollaboratorToDbRow(col: Collaborator) {
     created_at: col.createdAt || new Date().toISOString(),
     updated_at: col.updatedAt || new Date().toISOString(),
   };
+}
+
+function normalizeLoginUsername(rawInput: string): string {
+  const trimmed = rawInput.trim().toLowerCase().replace(/^@+/, '');
+  const localPart = trimmed.includes('@') ? trimmed.split('@')[0] : trimmed;
+  return localPart
+    .replace(/\s+/g, '.')
+    .replace(/[^a-z0-9._-]/g, '')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+|\.+$/g, '');
+}
+
+function formatSuggestedNameFromUsername(username: string): string {
+  const clean = normalizeLoginUsername(username);
+  if (!clean) return 'Novo Usuário';
+  const parts = clean
+    .split(/[._-]+/)
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return 'Novo Usuário';
+  return parts
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
 }
 
 function ensureActiveAdminAccounts(list: UserProfile[]): {
@@ -1480,20 +1513,23 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
   // 1. Novo Sistema de Autenticação Corporativa baseada em Usuário (nome.sobrenome)
   const loginWithUsername = useCallback(
     (usernameInput: string, passwordInput?: string): LoginResult => {
-      const cleanUsername = usernameInput.trim().toLowerCase();
-      if (!cleanUsername) {
+      const rawClean = usernameInput.trim().toLowerCase().replace(/^@+/, '');
+      const normalizedHandle = normalizeLoginUsername(rawClean);
+      if (!rawClean || !normalizedHandle) {
         return { success: false, message: 'Informe seu usuário corporativo (ex: nome.sobrenome).' };
       }
 
       const target = users.find(
         (u) =>
-          u.username.toLowerCase() === cleanUsername ||
-          u.email.toLowerCase() === cleanUsername
+          u.username.toLowerCase() === rawClean ||
+          u.username.toLowerCase() === normalizedHandle ||
+          u.email.toLowerCase() === rawClean
       );
 
       if (!target) {
         return {
           success: false,
+          notFound: true,
           message: 'Usuário não encontrado. Verifique a grafia ou solicite o primeiro acesso.',
         };
       }
@@ -1504,8 +1540,9 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         return {
           success: false,
           status: 'pendente_aprovacao',
+          alreadyPending: true,
           user: target,
-          message: 'Seu cadastro ainda aguarda aprovação de um Administrador.',
+          message: `Já existe uma solicitação de acesso pendente para @${target.username}. Aguarde a aprovação do administrador.`,
         };
       }
 
@@ -1599,39 +1636,97 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     [loginWithUsername]
   );
 
-  // Solicitar Primeiro Acesso
+  // Solicitar Primeiro Acesso (manual ou automático via tentativa de login)
   const requestAccess = useCallback(
-    async (fullName: string, requestedUsername: string): Promise<MutationResult> => {
-      if (!fullName.trim()) {
-        return { success: false, message: 'Por favor, informe seu Nome Completo.' };
-      }
-      const cleanUsername = requestedUsername
-        .trim()
-        .toLowerCase()
-        .replace(/\s+/g, '.');
+    async (
+      fullName: string,
+      requestedUsername: string,
+      options?: { cell?: string; password?: string; source?: 'manual' | 'auto_login' }
+    ): Promise<MutationResult & { alreadyPending?: boolean; user?: UserProfile }> => {
+      const cleanUsername = normalizeLoginUsername(requestedUsername);
 
       if (!cleanUsername) {
-        return { success: false, message: 'Por favor, informe o usuário desejado (nome.sobrenome).' };
-      }
-
-      if (users.some((u) => u.username.toLowerCase() === cleanUsername)) {
         return {
           success: false,
+          message: 'Por favor, informe um usuário corporativo válido (ex: nome.sobrenome).',
+        };
+      }
+
+      const isManual = options?.source !== 'auto_login';
+      if (isManual && !fullName.trim()) {
+        return { success: false, message: 'Por favor, informe seu Nome Completo.' };
+      }
+
+      const existingLocal = users.find(
+        (u) => u.username.toLowerCase() === cleanUsername
+      );
+      if (existingLocal) {
+        if (existingLocal.status === 'pendente_aprovacao') {
+          return {
+            success: false,
+            alreadyPending: true,
+            user: existingLocal,
+            message: `Já existe uma solicitação de acesso pendente para @${existingLocal.username}. Aguarde a aprovação do administrador.`,
+          };
+        }
+        return {
+          success: false,
+          user: existingLocal,
           message: 'Este nome de usuário já está cadastrado ou em análise.',
         };
       }
+
+      // Verificação anti-duplicidade também na base Supabase (quando conectado)
+      if (isSupabaseConfigured) {
+        const { data: existingRemoteRows, error: lookupError } = await supabase
+          .from('portal_users')
+          .select('*')
+          .eq('username', cleanUsername)
+          .limit(1);
+
+        if (!lookupError && Array.isArray(existingRemoteRows) && existingRemoteRows.length > 0) {
+          const remoteUser = mapDbRowToUserProfile(existingRemoteRows[0]);
+          setUsers((prev) =>
+            prev.some((u) => u.id === remoteUser.id) ? prev : [...prev, remoteUser]
+          );
+          if (remoteUser.status === 'pendente_aprovacao') {
+            return {
+              success: false,
+              alreadyPending: true,
+              user: remoteUser,
+              message: `Já existe uma solicitação de acesso pendente para @${remoteUser.username}. Aguarde a aprovação do administrador.`,
+            };
+          }
+          return {
+            success: false,
+            user: remoteUser,
+            message: 'Este nome de usuário já está cadastrado ou em análise.',
+          };
+        }
+      }
+
+      const resolvedFullName =
+        fullName.trim() || formatSuggestedNameFromUsername(cleanUsername);
+      const resolvedDepartment = options?.cell?.trim()
+        ? getCellName(options.cell.trim())
+        : 'Operações e Atendimento';
+      const resolvedPassword =
+        options?.password && options.password.trim().length > 0
+          ? options.password
+          : undefined;
 
       const nowIso = new Date().toISOString();
       const newUser: UserProfile = {
         id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         username: cleanUsername,
-        fullName: fullName.trim(),
+        fullName: resolvedFullName,
         email: `${cleanUsername}@portaldesempenho.corp`,
         role: 'auxiliar',
         status: 'pendente_aprovacao',
         canChangePassword: false,
+        password: resolvedPassword,
         isActive: false,
-        department: 'Operações e Atendimento',
+        department: resolvedDepartment,
         individualPermissions: [],
         createdAt: nowIso,
         lastLoginAt: '',
@@ -1649,17 +1744,24 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       appendAudit(
-        'Solicitação de Primeiro Acesso',
+        options?.source === 'auto_login'
+          ? 'Solicitação Automática de Acesso (Login)'
+          : 'Solicitação de Primeiro Acesso',
         'Autenticação',
-        `Solicitação de ${newUser.fullName} (@${newUser.username}) enviada para aprovação`,
+        options?.source === 'auto_login'
+          ? `Solicitação criada automaticamente ao tentar entrar com @${newUser.username} (nome sugerido: ${newUser.fullName})`
+          : `Solicitação de ${newUser.fullName} (@${newUser.username}) enviada para aprovação`,
         'Sucesso',
         newUser
       );
 
       return {
         success: true,
+        user: newUser,
         message:
-          'Solicitação enviada com sucesso! Seu acesso está aguardando liberação de um Administrador. Assim que for liberado, você poderá definir sua senha neste portal.',
+          options?.source === 'auto_login'
+            ? `Usuário não cadastrado — criamos automaticamente uma solicitação de acesso para @${newUser.username}! Aguarde a aprovação do administrador (caso tenha digitado seu usuário incorretamente, corrija acima).`
+            : 'Solicitação enviada com sucesso! Seu acesso está aguardando liberação de um Administrador. Assim que for liberado, você poderá acessar o portal.',
       };
     },
     [users, appendAudit]
@@ -1735,9 +1837,25 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
 
   // Ações de Governança do Administrador
   const approveUser = useCallback(
-    async (userId: string, role: UserRole): Promise<MutationResult> => {
+    async (
+      userId: string,
+      role: UserRole,
+      options?: { fullName?: string; cell?: string }
+    ): Promise<MutationResult> => {
+      if (!checkUserPermission(currentUser, 'users:manage')) {
+        return {
+          success: false,
+          message: 'Acesso negado: apenas administradores podem aprovar solicitações de acesso.',
+        };
+      }
+
       const target = users.find((u) => u.id === userId);
       if (!target) return { success: false, message: 'Usuário não encontrado.' };
+
+      const resolvedFullName = options?.fullName?.trim() || target.fullName;
+      const resolvedDepartment = options?.cell?.trim()
+        ? getCellName(options.cell.trim())
+        : target.department || 'Operações';
 
       const isColabRole = role === 'colaborador';
       const defaultPerms: PermissionKey[] = isColabRole
@@ -1747,13 +1865,57 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         !isColabRole &&
         (role === 'admin' || defaultPerms.includes('can_act_as_guardian_host'));
 
+      // Se o usuário já informou uma senha válida (>= 4 caracteres) ao solicitar acesso, ativa imediatamente
+      const hasReadyPassword = Boolean(target.password && target.password.trim().length >= 4);
+
+      let linkedCollaboratorId = target.collaboratorId;
+      if (isColabRole) {
+        const existingCollab = collaborators.find(
+          (c) =>
+            (linkedCollaboratorId && c.id === linkedCollaboratorId) ||
+            (c.username && c.username.toLowerCase() === target.username.toLowerCase())
+        );
+
+        if (existingCollab) {
+          linkedCollaboratorId = existingCollab.id;
+        } else {
+          const nowIso = new Date().toISOString();
+          const newCollab: Collaborator = {
+            id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            fullName: resolvedFullName,
+            username: target.username,
+            roleTitle: 'Colaborador em Treinamento',
+            cellTeam: getCellName(resolvedDepartment),
+            track: [],
+            status: 'novo',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          linkedCollaboratorId = newCollab.id;
+          setCollaborators((prev) => [newCollab, ...prev]);
+
+          if (isSupabaseConfigured) {
+            const { error: collabErr } = await supabase
+              .from('collaborators')
+              .upsert(mapCollaboratorToDbRow(newCollab));
+            if (collabErr) {
+              console.error('Erro ao criar colaborador vinculado na aprovação:', collabErr);
+            }
+          }
+        }
+      }
+
       const updatedUser: UserProfile = {
         ...target,
+        fullName: resolvedFullName,
+        department: resolvedDepartment,
         role,
-        status: 'aprovado_sem_senha',
-        canChangePassword: true,
+        password: hasReadyPassword ? target.password : undefined,
+        status: hasReadyPassword ? 'ativo' : 'aprovado_sem_senha',
+        canChangePassword: !hasReadyPassword,
         isActive: true,
         isGuardianHost: hasGuardianDefault,
+        collaboratorId: isColabRole ? linkedCollaboratorId : target.collaboratorId,
         individualPermissions: defaultPerms,
       };
 
@@ -1771,16 +1933,20 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       appendAudit(
         'Aprovação de Usuário',
         'Administração',
-        `Acesso de ${target.fullName} (@${target.username}) aprovado como ${role}`,
+        `Acesso de ${updatedUser.fullName} (@${updatedUser.username}) aprovado como ${role} (${resolvedDepartment})${
+          hasReadyPassword ? ' com senha já configurada' : ''
+        }`,
         'Sucesso'
       );
 
       return {
         success: true,
-        message: `Usuário ${target.fullName} aprovado como ${role}. Agora ele pode definir a senha no primeiro acesso.`,
+        message: hasReadyPassword
+          ? `Usuário ${updatedUser.fullName} aprovado como ${role}! O acesso já está ativo com a senha informada no login.`
+          : `Usuário ${updatedUser.fullName} aprovado como ${role}. Agora ele pode definir a senha no primeiro acesso.`,
       };
     },
-    [users, roleDefaultPermissions, appendAudit]
+    [currentUser, users, collaborators, roleDefaultPermissions, appendAudit]
   );
 
   const rejectOrBlockUser = useCallback(

@@ -8,9 +8,11 @@ import {
   Shield,
   AlertTriangle,
   RefreshCw,
+  Clock,
 } from 'lucide-react';
 import { usePortalStore } from '../context/PortalStoreContext';
 import { useToast } from '../context/ToastContext';
+import { CLEAN_CELL_NAMES } from '../types/portal';
 import { SetPasswordView } from './SetPasswordView';
 
 interface AuthLoginViewProps {
@@ -44,10 +46,14 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [pendingNoticeUsername, setPendingNoticeUsername] = useState<string | null>(null);
+  const [autoCreatedUsername, setAutoCreatedUsername] = useState<string | null>(null);
+  const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
 
   // Estados para Solicitar Primeiro Acesso
   const [reqFullName, setReqFullName] = useState('');
   const [reqUsername, setReqUsername] = useState('');
+  const [reqCell, setReqCell] = useState('');
   const [reqSuccessMsg, setReqSuccessMsg] = useState<string | null>(null);
   const [reqErrorMsg, setReqErrorMsg] = useState<string | null>(null);
   const [isSubmittingReq, setIsSubmittingReq] = useState(false);
@@ -55,12 +61,14 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
   // Redirecionamento para tela de definição de senha
   const [setPasswordTargetUsername, setSetPasswordTargetUsername] = useState('');
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
+    setPendingNoticeUsername(null);
+    setAutoCreatedUsername(null);
 
-    const cleanUser = username.trim().toLowerCase();
+    const cleanUser = username.trim().toLowerCase().replace(/^@+/, '');
     if (!cleanUser) {
       setErrorMsg('Informe seu usuário corporativo.');
       return;
@@ -70,7 +78,7 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
 
     // Se o usuário precisa definir senha (aprovado sem senha)
     if (res.status === 'aprovado_sem_senha') {
-      setSetPasswordTargetUsername(cleanUser);
+      setSetPasswordTargetUsername(res.user?.username || cleanUser);
       setInfoMsg(res.message);
       setTimeout(() => {
         setAuthMode('set-password');
@@ -78,11 +86,39 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
       return;
     }
 
+    // Se já existe uma solicitação pendente para esse usuário
+    if (res.status === 'pendente_aprovacao' || res.alreadyPending) {
+      setPendingNoticeUsername(res.user?.username || cleanUser);
+      return;
+    }
+
+    // Se o usuário ainda não existe, cria automaticamente uma solicitação pendente
+    if (res.notFound) {
+      setIsSubmittingLogin(true);
+      const reqRes = await requestAccess('', cleanUser, {
+        password: password || undefined,
+        source: 'auto_login',
+      });
+      setIsSubmittingLogin(false);
+
+      if (reqRes.alreadyPending) {
+        setPendingNoticeUsername(reqRes.user?.username || cleanUser);
+        return;
+      }
+
+      if (reqRes.success) {
+        setAutoCreatedUsername(reqRes.user?.username || cleanUser);
+        return;
+      }
+
+      setErrorMsg(reqRes.message);
+      return;
+    }
+
     if (!res.success) {
       setErrorMsg(res.message);
     }
   };
-
 
   const handleRequestAccessSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,13 +131,17 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
     }
 
     setIsSubmittingReq(true);
-    const res = await requestAccess(reqFullName, reqUsername);
+    const res = await requestAccess(reqFullName, reqUsername, {
+      cell: reqCell || undefined,
+      source: 'manual',
+    });
     setIsSubmittingReq(false);
 
     if (res.success) {
       setReqSuccessMsg(res.message);
       setReqFullName('');
       setReqUsername('');
+      setReqCell('');
     } else {
       setReqErrorMsg(res.message);
     }
@@ -204,6 +244,38 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
                 </div>
               )}
 
+              {pendingNoticeUsername && (
+                <div
+                  role="status"
+                  className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-2.5 text-xs text-amber-950 font-medium leading-relaxed"
+                >
+                  <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span>
+                    Já existe uma solicitação de acesso pendente para{' '}
+                    <span className="font-mono font-bold text-amber-900">
+                      @{pendingNoticeUsername}
+                    </span>
+                    . Aguarde a aprovação do administrador.
+                  </span>
+                </div>
+              )}
+
+              {autoCreatedUsername && (
+                <div
+                  role="status"
+                  className="p-4 bg-emerald-50 border border-emerald-300 rounded-xl flex items-start gap-2.5 text-xs text-emerald-950 font-medium leading-relaxed shadow-2xs"
+                >
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="font-extrabold text-[#0f3e2e]">
+                      Usuário não cadastrado — criamos automaticamente uma solicitação de acesso para{' '}
+                      <span className="font-mono">@{autoCreatedUsername}</span>!
+                    </strong>{' '}
+                    Aguarde a aprovação do administrador (caso tenha digitado seu usuário incorretamente, corrija acima).
+                  </span>
+                </div>
+              )}
+
               {infoMsg && (
                 <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start gap-2.5 text-xs text-emerald-900 font-medium">
                   <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
@@ -259,10 +331,11 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
 
                 <button
                   type="submit"
-                  className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                  disabled={isSubmittingLogin}
+                  className="w-full py-2.5 px-4 bg-[#0f3e2e] hover:bg-emerald-900 text-white text-xs font-bold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs disabled:opacity-60"
                 >
                   <Lock className="w-3.5 h-3.5" />
-                  <span>Entrar no Portal</span>
+                  <span>{isSubmittingLogin ? 'Verificando acesso...' : 'Entrar no Portal'}</span>
                 </button>
               </form>
 
@@ -355,10 +428,28 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({ initialMode = 'log
                   </span>
                 </div>
 
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Célula / Área (Opcional)
+                  </label>
+                  <select
+                    value={reqCell}
+                    onChange={(e) => setReqCell(e.target.value)}
+                    className="w-full border border-slate-300 rounded-lg px-3.5 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600 font-medium"
+                  >
+                    <option value="">Operações e Atendimento (Geral)</option>
+                    {CLEAN_CELL_NAMES.map((cellName) => (
+                      <option key={cellName} value={cellName}>
+                        {cellName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <button
                   type="submit"
                   disabled={isSubmittingReq}
-                  className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs disabled:opacity-50"
+                  className="w-full py-2.5 px-4 bg-[#0f3e2e] hover:bg-emerald-900 text-white text-xs font-bold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs disabled:opacity-50"
                 >
                   <UserPlus className="w-3.5 h-3.5" />
                   <span>{isSubmittingReq ? 'Enviando...' : 'Enviar Solicitação de Acesso'}</span>

@@ -29,6 +29,8 @@ import {
 import {
   Category,
   CategoryType,
+  CLEAN_CELL_NAMES,
+  getCellName,
   isGuardianHostUser,
   PermissionKey,
   UserRole,
@@ -84,8 +86,10 @@ export const AdminGovernanceView: React.FC = () => {
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | UserStatus>('ativo');
 
-  // Papel temporário selecionado para cada usuário na fila de aprovação
+  // Papel, nome completo e célula editáveis para cada usuário na fila de aprovação
   const [pendingApprovalRoles, setPendingApprovalRoles] = useState<Record<string, UserRole>>({});
+  const [pendingApprovalNames, setPendingApprovalNames] = useState<Record<string, string>>({});
+  const [pendingApprovalCells, setPendingApprovalCells] = useState<Record<string, string>>({});
 
   const selectedUser = useMemo(
     () => users.find((u) => u.id === selectedUserId) || users[0] || null,
@@ -240,9 +244,24 @@ export const AdminGovernanceView: React.FC = () => {
     showToast(res.message, res.success ? 'success' : 'error');
   };
 
-  const handleApprove = async (userId: string) => {
-    const role = pendingApprovalRoles[userId] || 'auxiliar';
-    const res = await approveUser(userId, role);
+  const handleApprove = async (pendingUser: {
+    id: string;
+    fullName: string;
+    department: string;
+  }) => {
+    const role = pendingApprovalRoles[pendingUser.id] || 'colaborador';
+    const fullName = (pendingApprovalNames[pendingUser.id] ?? pendingUser.fullName).trim();
+    const cell = pendingApprovalCells[pendingUser.id] ?? pendingUser.department;
+
+    if (!fullName) {
+      showToast('Informe o nome completo do usuário antes de aprovar.', 'error');
+      return;
+    }
+
+    const res = await approveUser(pendingUser.id, role, {
+      fullName,
+      cell,
+    });
     showToast(res.message, res.success ? 'success' : 'error');
   };
 
@@ -687,7 +706,7 @@ export const AdminGovernanceView: React.FC = () => {
                   Fila de Solicitações de Acesso Pendentes
                 </h2>
                 <p className="text-xs text-amber-800 mt-0.5">
-                  Novos colaboradores que solicitaram acesso através da tela de login. Ao aprovar, o usuário recebe status &quot;Aprovado sem Senha&quot; e poderá definir sua senha pessoal no primeiro login.
+                  Solicitações enviadas manualmente ou geradas automaticamente ao tentar entrar no portal. Edite o nome completo, defina o perfil e a célula antes de aprovar.
                 </p>
               </div>
             </div>
@@ -709,7 +728,17 @@ export const AdminGovernanceView: React.FC = () => {
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {pendingUsers.map((pending) => {
-                const assignedRole = pendingApprovalRoles[pending.id] || 'auxiliar';
+                const assignedRole = pendingApprovalRoles[pending.id] || 'colaborador';
+                const draftName = pendingApprovalNames[pending.id] ?? pending.fullName;
+                const normalizedExistingCell = CLEAN_CELL_NAMES.includes(
+                  getCellName(pending.department)
+                )
+                  ? getCellName(pending.department)
+                  : 'Operações e Atendimento';
+                const draftCell = pendingApprovalCells[pending.id] ?? normalizedExistingCell;
+                const hasPredefinedPassword = Boolean(
+                  pending.password && pending.password.trim().length >= 4
+                );
 
                 return (
                   <div
@@ -719,29 +748,89 @@ export const AdminGovernanceView: React.FC = () => {
                     <div className="absolute top-0 left-0 right-0 h-1 bg-amber-400" />
 
                     <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <h3 className="text-sm font-black text-slate-900">
-                          {pending.fullName}
-                        </h3>
-                        <div className="text-xs font-mono text-emerald-800 font-bold mt-0.5">
-                          @{pending.username}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-black text-slate-900 truncate">
+                            {draftName || pending.fullName}
+                          </span>
+                          <span className="text-xs font-mono text-emerald-800 font-bold">
+                            @{pending.username}
+                          </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-1">
-                          Departamento: {pending.department || 'Operações'} · Solicitado em: {new Date(pending.createdAt).toLocaleDateString('pt-BR')}
+                        <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2 flex-wrap">
+                          <span>
+                            Solicitado em: {new Date(pending.createdAt).toLocaleDateString('pt-BR')}
+                          </span>
+                          <span>·</span>
+                          {hasPredefinedPassword ? (
+                            <span className="text-emerald-700 font-semibold">
+                              Senha informada no login (acesso imediato ao aprovar)
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">
+                              Definirá senha no 1º acesso
+                            </span>
+                          )}
                         </div>
                       </div>
 
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 uppercase">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 uppercase shrink-0">
                         Pendente
                       </span>
                     </div>
 
+                    {/* Edição de Nome Completo e Vínculo de Célula */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Nome Completo
+                        </label>
+                        <input
+                          type="text"
+                          value={draftName}
+                          onChange={(e) =>
+                            setPendingApprovalNames((prev) => ({
+                              ...prev,
+                              [pending.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Nome completo do usuário"
+                          className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Célula / Área
+                        </label>
+                        <select
+                          value={draftCell}
+                          onChange={(e) =>
+                            setPendingApprovalCells((prev) => ({
+                              ...prev,
+                              [pending.id]: e.target.value,
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                        >
+                          <option value="Operações e Atendimento">
+                            Operações e Atendimento (Geral)
+                          </option>
+                          {CLEAN_CELL_NAMES.map((cellName) => (
+                            <option key={cellName} value={cellName}>
+                              {cellName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
                     <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                       <label className="block text-[11px] font-bold text-slate-700">
-                        Atribuir Função ao Aprovar:
+                        Atribuir Perfil ao Aprovar:
                       </label>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                        {(['colaborador', 'auxiliar', 'avaliador', 'admin'] as UserRole[]).map((r) => (
+                        {(['colaborador', 'avaliador', 'auxiliar', 'admin'] as UserRole[]).map((r) => (
                           <button
                             key={r}
                             type="button"
@@ -753,16 +842,16 @@ export const AdminGovernanceView: React.FC = () => {
                             }
                             className={`py-1.5 px-2 rounded-lg font-bold text-[11px] border transition-all cursor-pointer ${
                               assignedRole === r
-                                ? 'bg-emerald-700 text-white border-emerald-800 shadow-xs'
+                                ? 'bg-[#0f3e2e] text-white border-[#0f3e2e] shadow-xs'
                                 : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
                             }`}
                           >
                             {r === 'colaborador'
                               ? 'Colaborador'
-                              : r === 'auxiliar'
-                              ? 'Auxiliar'
                               : r === 'avaliador'
                               ? 'Avaliador'
+                              : r === 'auxiliar'
+                              ? 'Ator'
                               : 'Admin'}
                           </button>
                         ))}
@@ -777,16 +866,16 @@ export const AdminGovernanceView: React.FC = () => {
                         className="px-3.5 py-2 text-xs font-bold text-red-700 hover:text-red-800 hover:bg-red-50 border border-red-200 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
                         <UserX className="w-3.5 h-3.5" />
-                        <span>Recusar / Bloquear</span>
+                        <span>Recusar</span>
                       </button>
 
                       <button
                         type="button"
-                        onClick={() => handleApprove(pending.id)}
-                        className="px-4 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
+                        onClick={() => handleApprove(pending)}
+                        className="px-4 py-2 text-xs font-bold text-white bg-[#0f3e2e] hover:bg-emerald-900 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
                       >
                         <UserCheck className="w-3.5 h-3.5" />
-                        <span>Aprovar Acesso</span>
+                        <span>Aprovar</span>
                       </button>
                     </div>
                   </div>
