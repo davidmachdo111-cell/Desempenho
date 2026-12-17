@@ -970,7 +970,7 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         .limit(1);
 
       if (error) {
-        console.error('Falha ao verificar conexão com o Supabase:', error);
+        console.warn('Supabase indisponível ao verificar conexão:', error.message || error);
         setIsDatabaseOffline(true);
         return false;
       }
@@ -978,7 +978,7 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
       setIsDatabaseOffline(false);
       return true;
     } catch (err) {
-      console.error('Exceção ao verificar conexão com o Supabase:', err);
+      console.warn('Supabase indisponível (exceção de rede):', err);
       setIsDatabaseOffline(true);
       return false;
     } finally {
@@ -1371,7 +1371,7 @@ export const PortalStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         setLastSyncedAt(new Date().toISOString());
       }
     } catch (err) {
-      console.error('Erro ao sincronizar dados com Supabase:', err);
+      console.warn('Sincronização com Supabase temporariamente indisponível:', err);
       if (isDatabaseConnectionError(err) || err instanceof TypeError) {
         notifyDatabaseOffline(true);
       }

@@ -1,9 +1,38 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) || '';
-const supabaseAnonKey = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) || '';
+function sanitizeEnvValue(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
+}
 
-export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+function isValidHttpUrl(value: string): boolean {
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      Boolean(parsed.hostname) &&
+      parsed.hostname !== 'mock-portal-desempenho.supabase.co'
+    );
+  } catch {
+    return false;
+  }
+}
+
+const rawSupabaseUrl = sanitizeEnvValue(
+  typeof import.meta !== 'undefined' ? import.meta.env?.VITE_SUPABASE_URL : ''
+).replace(/\/+$/, '');
+const supabaseAnonKey = sanitizeEnvValue(
+  typeof import.meta !== 'undefined' ? import.meta.env?.VITE_SUPABASE_ANON_KEY : ''
+);
+const supabaseUrl = isValidHttpUrl(rawSupabaseUrl) ? rawSupabaseUrl : '';
+
+export const isSupabaseConfigured = Boolean(
+  supabaseUrl &&
+    supabaseAnonKey &&
+    !supabaseAnonKey.startsWith('MY_') &&
+    supabaseAnonKey !== 'mock-anon-key'
+);
 
 type NetworkErrorListener = (error: unknown) => void;
 type RequestSuccessListener = () => void;
@@ -77,11 +106,33 @@ export function isDatabaseConnectionError(error: unknown): boolean {
     combined.includes('pgrst000') ||
     combined.includes('service unavailable') ||
     combined.includes('bad gateway') ||
-    combined.includes('gateway timeout')
+    combined.includes('gateway timeout') ||
+    combined.includes('supabase indisponível')
+  );
+}
+
+function createOfflineResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      message: 'Supabase indisponível (falha de conexão)',
+      details: 'Service Unavailable',
+      hint: 'Verifique a conexão com a internet ou se o projeto Supabase está ativo.',
+      code: 'PGRST000',
+    }),
+    {
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: { 'Content-Type': 'application/json' },
+    }
   );
 }
 
 const monitoredFetch: typeof fetch = async (input, init) => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    notifyNetworkError(new Error('Navegador sem conexão com a internet'));
+    return createOfflineResponse();
+  }
+
   try {
     const response = await fetch(input, init);
     if (response.status >= 500) {
@@ -94,7 +145,7 @@ const monitoredFetch: typeof fetch = async (input, init) => {
     return response;
   } catch (err) {
     notifyNetworkError(err);
-    throw err;
+    return createOfflineResponse();
   }
 };
 
